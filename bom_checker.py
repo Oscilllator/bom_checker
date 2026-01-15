@@ -9,12 +9,36 @@ by AI to verify correct part assignments.
 
 import argparse
 import csv
+import re
 import sqlite3
 import sys
-import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
+
+
+def extract_value(description: str) -> str:
+    """Extract the primary electrical value from a JLCPCB description."""
+    if not description:
+        return ""
+
+    # Inductance: look for values like 6.8nH, 10uH (check before resistance due to mΩ conflicts)
+    match = re.search(r'(\d+(?:\.\d+)?[pnuμm]?H)\b', description)
+    if match:
+        return match.group(1)
+
+    # Capacitance: look for values like 100nF, 22uF, 470pF
+    match = re.search(r'(\d+(?:\.\d+)?[pnuμm]?F)', description)
+    if match:
+        return match.group(1)
+
+    # Resistance: look for values like 10kΩ, 470Ω, 4.7MΩ
+    match = re.search(r'(\d+(?:\.\d+)?[kKmM]?Ω)', description)
+    if match:
+        return match.group(1)
+
+    return ""
 
 
 JLCPCB_API_URL = "https://cart.jlcpcb.com/shoppingCart/smtGood/getComponentDetail"
@@ -83,7 +107,7 @@ def main():
     parser.add_argument(
         "project_path",
         type=Path,
-        help="Path to the KiCad project directory",
+        help="Path to KiCad project directory",
     )
     parser.add_argument(
         "-o", "--output",
@@ -91,10 +115,10 @@ def main():
         help="Output CSV path (default: <project>/jlcpcb/BOM_with_descriptions.csv)",
     )
     parser.add_argument(
-        "--delay",
-        type=float,
-        default=0.5,
-        help="Delay between API requests in seconds (default: 0.5)",
+        "--workers",
+        type=int,
+        default=8,
+        help="Number of parallel workers for API requests (default: 8)",
     )
     args = parser.parse_args()
 
@@ -111,37 +135,40 @@ def main():
     parts = get_parts_from_db(db_path)
     print(f"Found {len(parts)} unique part/LCSC combinations")
 
-    print(f"\nFetching JLCPCB descriptions...")
-    results = []
-    for i, part in enumerate(parts, 1):
-        lcsc = part["lcsc"]
-        print(f"  [{i}/{len(parts)}] Fetching {lcsc}...")
+    print(f"\nFetching JLCPCB descriptions with {args.workers} workers...")
 
-        details = fetch_jlcpcb_details(lcsc)
-
-        results.append({
-            "LCSC": lcsc,
+    def fetch_part(part):
+        details = fetch_jlcpcb_details(part["lcsc"])
+        return {
+            "LCSC": part["lcsc"],
             "Designators": part["designators"],
             "BOM_Value": part["value"],
+            "JLCPCB_Value": extract_value(details["description"]),
             "Footprint": part["footprint"],
             "JLCPCB_Name": details["name"],
-            "JLCPCB_Specs": details["specs"],
             "JLCPCB_Description": details["description"],
             "Manufacturer": details["manufacturer"],
             "Stock": details["stock"],
-        })
+        }
 
-        if i < len(parts):
-            time.sleep(args.delay)
+    results = []
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures = {executor.submit(fetch_part, part): part for part in parts}
+        for i, future in enumerate(as_completed(futures), 1):
+            part = futures[future]
+            print(f"  [{i}/{len(parts)}] Fetched {part['lcsc']}")
+            results.append(future.result())
+
+    # Sort results by LCSC to maintain consistent ordering
+    results.sort(key=lambda x: x["LCSC"])
 
     print(f"\nWriting output to: {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with open(output_path, "w", newline="", encoding="utf-8") as f:
         fieldnames = [
-            "LCSC", "Designators", "BOM_Value", "Footprint",
-            "JLCPCB_Name", "JLCPCB_Specs", "JLCPCB_Description",
-            "Manufacturer", "Stock"
+            "LCSC", "Designators", "BOM_Value", "JLCPCB_Value", "Footprint",
+            "JLCPCB_Name", "JLCPCB_Description", "Manufacturer", "Stock"
         ]
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
