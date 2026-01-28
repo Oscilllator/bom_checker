@@ -18,6 +18,68 @@ from pathlib import Path
 import requests
 
 
+def get_lcsc_from_schematics(project_path: Path) -> dict[str, str]:
+    """Extract LCSC Part fields from KiCad schematic files.
+
+    Returns a dict mapping reference designator to LCSC part number.
+    """
+    lcsc_map = {}
+
+    # Find all schematic files
+    schematic_files = list(project_path.glob("*.kicad_sch"))
+
+    for sch_file in schematic_files:
+        content = sch_file.read_text(encoding="utf-8")
+
+        # KiCad 6+ schematic format has symbol instances with:
+        # - (property "LCSC Part" "C12345" ...) for the LCSC number
+        # - (instances (project "" (path "..." (reference "R1") ...))) for the designator
+
+        # Find symbol blocks - they start with (symbol followed by newline and (lib_id
+        # and end before the next top-level (symbol or end of symbols section
+        # We use a simpler approach: find each top-level symbol block
+
+        # Split by top-level symbol declarations (outside lib_symbols)
+        # First, find where lib_symbols ends
+        lib_symbols_end = content.find("\n\t(symbol")
+        if lib_symbols_end == -1:
+            continue
+
+        # Get only the part after lib_symbols
+        instances_section = content[lib_symbols_end:]
+
+        # Find all symbol blocks with their content
+        # Each symbol block starts with \n\t(symbol and contains properties and instances
+        symbol_blocks = re.split(r'\n\t\(symbol\b', instances_section)
+
+        for block in symbol_blocks[1:]:  # Skip first empty split
+            # Extract LCSC Part field (try common variations)
+            lcsc_match = re.search(
+                r'\(property\s+"(?:LCSC Part|LCSC|JLCPCB Part|JLC Part)"\s+"([^"]*)"',
+                block,
+                re.IGNORECASE
+            )
+
+            # Extract reference from instances section
+            ref_match = re.search(
+                r'\(instances\s+\(project\s+"[^"]*"\s+\(path\s+"[^"]*"\s+\(reference\s+"([^"]+)"',
+                block
+            )
+
+            if ref_match:
+                reference = ref_match.group(1)
+                # Skip power symbols
+                if reference.startswith("#"):
+                    continue
+
+                if lcsc_match:
+                    lcsc_map[reference] = lcsc_match.group(1)
+                else:
+                    lcsc_map[reference] = ""
+
+    return lcsc_map
+
+
 def extract_value(description: str) -> str:
     """Extract the primary electrical value from a JLCPCB description."""
     if not description:
@@ -135,14 +197,31 @@ def main():
     parts = get_parts_from_db(db_path)
     print(f"Found {len(parts)} unique part/LCSC combinations")
 
+    print("Reading LCSC fields from schematic files...")
+    schematic_lcsc = get_lcsc_from_schematics(project_path)
+    print(f"Found {sum(1 for v in schematic_lcsc.values() if v)} LCSC fields in schematics")
+
     print(f"\nFetching JLCPCB descriptions with {args.workers} workers...")
 
     def fetch_part(part):
         details = fetch_jlcpcb_details(part["lcsc"])
+
+        # Get schematic LCSC values for all designators in this group
+        designators = part["designators"].split(",")
+        sch_lcsc_values = set()
+        for des in designators:
+            des = des.strip()
+            if des in schematic_lcsc and schematic_lcsc[des]:
+                sch_lcsc_values.add(schematic_lcsc[des])
+
+        # Join unique schematic LCSC values (usually should be just one)
+        sch_lcsc_str = ",".join(sorted(sch_lcsc_values)) if sch_lcsc_values else ""
+
         return {
             "LCSC": part["lcsc"],
+            "Schematic_LCSC": sch_lcsc_str,
             "Designators": part["designators"],
-            "BOM_Value": part["value"],
+            "Schematic_Value": part["value"],
             "JLCPCB_Value": extract_value(details["description"]),
             "Footprint": part["footprint"],
             "JLCPCB_Name": details["name"],
@@ -167,8 +246,8 @@ def main():
 
     with open(output_path, "w", newline="", encoding="utf-8") as f:
         fieldnames = [
-            "LCSC", "Designators", "BOM_Value", "JLCPCB_Value", "Footprint",
-            "JLCPCB_Name", "JLCPCB_Description", "Manufacturer", "Stock"
+            "LCSC", "Schematic_LCSC", "Designators", "Schematic_Value", "JLCPCB_Value",
+            "Footprint", "JLCPCB_Name", "JLCPCB_Description", "Manufacturer", "Stock"
         ]
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
